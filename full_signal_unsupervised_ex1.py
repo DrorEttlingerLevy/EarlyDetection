@@ -5,6 +5,8 @@ Does NOT compute feeding / time features — expects columns already present:
   channel, signal, time_since_feeding, sin_time, cos_time, is_feeding, time
 Train/val on NON-feeding windows only (is_feeding == 0 for every step in the window).
 Train period = first TRAIN_DAYS calendar days; save under artifacts/ex1.
+Set PLOT_ONLY=True to load artifacts and plot recon MSE (blue train band) without retraining.
+Set PLOT_SIGNAL_ONLY=True to plot raw non-feeding signal only.
 """
 
 from __future__ import annotations
@@ -26,9 +28,10 @@ from torch.utils.data import DataLoader, TensorDataset
 DATA_PATH = r"C:\Users\dror\Projects\EarlyDetection\ex1_features.parquet"
 ARTIFACT_DIR = Path(r"C:\Users\dror\Projects\EarlyDetection\artifacts\ex1")
 
-# Skip train/score; only plot raw non-feeding signal from parquet
-PLOT_SIGNAL_ONLY = True
-PLOT_ONLY = False
+# PLOT_SIGNAL_ONLY: raw non-feeding signal only (no AE plot)
+# PLOT_ONLY: load artifacts/ex1 and plot recon MSE (incl. train band), no retrain
+PLOT_SIGNAL_ONLY = False
+PLOT_ONLY = True
 SAVE_ARTIFACTS = True
 FEATURE_PLOT_STRIDE = 1
 
@@ -51,8 +54,12 @@ N_FEATURES = 5        # signal + time_since_feeding + sin_time + cos_time + is_f
 FEAT_NAMES = ["signal", "time_since_feeding", "sin_time", "cos_time", "is_feeding"]
 IS_FEEDING_FEAT = FEAT_NAMES.index("is_feeding")
 TRAIN_NON_FEEDING_ONLY = True  # train/val only on windows with is_feeding == 0 everywhere
-EPOCHS = 1000
-PATIENCE = 1000
+# Also score/plot/export only non-feeding windows (same domain as training)
+SCORE_NON_FEEDING_ONLY = True
+# Widen each is_feeding==1 region by this many minutes on both sides
+IS_FEEDING_PAD_MIN = 15
+EPOCHS = 600
+PATIENCE = 400
 BATCH_SIZE = 128
 LR = 1e-3
 RANDOM_STATE = 42
@@ -452,6 +459,19 @@ def thresholds_from_results(
     return out
 
 
+def results_for_plot(results_by_ch: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:
+    """Drop feeding windows from results when SCORE_NON_FEEDING_ONLY (e.g. old artifacts)."""
+    if not SCORE_NON_FEEDING_ONLY:
+        return results_by_ch
+    out: dict[str, pd.DataFrame] = {}
+    for ch, res in results_by_ch.items():
+        if "is_feeding_window" not in res.columns:
+            out[ch] = res
+            continue
+        out[ch] = res.loc[res["is_feeding_window"].to_numpy(dtype=float) < 0.5].reset_index(drop=True)
+    return out
+
+
 def plot_all_channels_excess_auc(
     results_by_ch: dict[str, pd.DataFrame],
     thresholds: dict[str, float],
@@ -603,13 +623,13 @@ def plot_all_channels_excess_auc(
             )
         ax.set_ylim(y_lo, y_hi)
         ax.set_ylabel("Recon MSE")
-        ax.set_title(f"{ch} — reconstruction error vs time")
+        ax.set_title(f"{ch} — reconstruction error vs time (non-feeding only)")
         ax.legend(loc="upper left", fontsize=8)
         ax.grid(True, alpha=0.3)
 
     axes[-1].set_xlabel("Time")
     fig.suptitle(
-        f"LSTM AE — excess AUC + per-channel recon MSE | P{THRESHOLD_PERCENTILE:g}",
+        f"LSTM AE — excess AUC + per-channel recon MSE (non-feeding) | P{THRESHOLD_PERCENTILE:g}",
         fontsize=12,
     )
     fig.autofmt_xdate()
@@ -809,6 +829,39 @@ def plot_daily_means_no_rolling(
     plt.show()
 
 
+def expand_is_feeding(long: pd.DataFrame, pad_min: float = IS_FEEDING_PAD_MIN) -> pd.DataFrame:
+    """Set is_feeding=1 for any sample within ±pad_min of an existing feeding sample (per channel)."""
+    if pad_min <= 0:
+        return long
+    out = long["is_feeding"].to_numpy(dtype=np.float32).copy()
+    pad_s = float(pad_min) * 60.0
+
+    for _, g in long.groupby(long["channel"].astype(str), sort=False):
+        idx = g.index.to_numpy()
+        times = g["time"].to_numpy(dtype="datetime64[ns]")
+        feed = g["is_feeding"].to_numpy(dtype=float) >= 0.5
+        if not feed.any():
+            continue
+        f = times[feed]
+        i = np.searchsorted(f, times, side="left")
+        best = np.full(len(times), np.inf, dtype=np.float64)
+        right = i < len(f)
+        best[right] = np.minimum(
+            best[right],
+            np.abs((times[right] - f[i[right]]).astype("timedelta64[s]").astype(np.float64)),
+        )
+        left = i > 0
+        best[left] = np.minimum(
+            best[left],
+            np.abs((times[left] - f[i[left] - 1]).astype("timedelta64[s]").astype(np.float64)),
+        )
+        out[idx] = np.maximum(out[idx], (best <= pad_s).astype(np.float32))
+
+    long = long.copy()
+    long["is_feeding"] = out
+    return long
+
+
 def plot_non_feeding_signal(
     long: pd.DataFrame,
     channels: list[str],
@@ -878,151 +931,175 @@ print(
     f"Feature rows: {len(df):,} | channels={sorted(df['channel'].unique())} | "
     f"{df['time'].min()} -> {df['time'].max()}"
 )
-print(f"is_feeding ones (from parquet)={int(df['is_feeding'].sum()):,} / {len(df):,}")
+n_feed_raw = int((df["is_feeding"].to_numpy(dtype=float) >= 0.5).sum())
+print(f"is_feeding ones (from parquet)={n_feed_raw:,} / {len(df):,}")
+if IS_FEEDING_PAD_MIN > 0:
+    df = expand_is_feeding(df, IS_FEEDING_PAD_MIN)
+    n_feed_pad = int((df["is_feeding"].to_numpy(dtype=float) >= 0.5).sum())
+    print(
+        f"is_feeding ones after ±{IS_FEEDING_PAD_MIN:g} min pad={n_feed_pad:,} / {len(df):,} "
+        f"(+{n_feed_pad - n_feed_raw:,})"
+    )
 
 if PLOT_SIGNAL_ONLY:
-    print("PLOT_SIGNAL_ONLY=True — plotting non-feeding signal, skipping train.")
+    print("PLOT_SIGNAL_ONLY=True — plotting non-feeding signal, skipping train/AE plot.")
     plot_non_feeding_signal(df, channels=all_score_channels)
     print("Done.")
     raise SystemExit(0)
 
+tank_channels_plot = {t: TANK_CHANNELS[t] for t in SCORE_TANKS}
 DEVICE = _require_cuda()
 print(f"Device: {DEVICE} | GPU: {torch.cuda.get_device_name(0)}")
 print(
     f"Config: LSTM(64)->LSTM(32)->Repeat->LSTM(32)->LSTM(64) | "
     f"SEQ_LEN={SEQ_LEN} ({SEQ_LEN * 6 / 60:.1f} min) | STRIDE={STRIDE} (~{STRIDE * 6 / 60:.1f} min) | "
     f"EPOCHS={EPOCHS} | PATIENCE={PATIENCE} | features={FEAT_NAMES} | "
-    f"tanks={SCORE_TANKS} | TRAIN_DAYS={TRAIN_DAYS}"
+    f"tanks={SCORE_TANKS} | TRAIN_DAYS={TRAIN_DAYS} | PLOT_ONLY={PLOT_ONLY}"
 )
 
-tank_channels_plot = {t: TANK_CHANNELS[t] for t in SCORE_TANKS}
-
-t_train_end, t_val_end, HEALTHY_BEFORE = first_n_days_train_val_ends(df["time"], TRAIN_DAYS)
-print(
-    f"Train on first {TRAIN_DAYS} calendar days | features={FEAT_NAMES}: "
-    f"train <= {t_train_end} | val ({t_train_end} , {t_val_end}] | "
-    f"unseen >= {HEALTHY_BEFORE} | sick marker >= {SICK_AFTER}"
-)
-
-cont_cols = ["signal", "time_since_feeding", "sin_time", "cos_time"]
-models: dict[str, LSTMAutoencoder] = {}
-scalers: dict[str, StandardScaler] = {}
-thresholds: dict[str, float] = {}
-results_by_ch: dict[str, pd.DataFrame] = {}
-
-for tank in SCORE_TANKS:
-    channels = TANK_CHANNELS[tank]
-    print(f"\n######## Tank{tank} {channels} ########")
-    for ch in channels:
-        print(f"\n=== Channel {ch} (own scaler + AE, non-feeding train/val) ===")
-        ch_df = df.loc[df["channel"].astype(str) == ch].reset_index(drop=True)
-        times_ch = ch_df["time"]
-        row_non_feed = ch_df["is_feeding"].to_numpy(dtype=float) < 0.5
-
-        train_sample_mask = (times_ch <= t_train_end).to_numpy() & row_non_feed
-        if train_sample_mask.sum() < 10:
-            raise RuntimeError(f"Too few non-feeding train samples for {ch}")
-        scaler = StandardScaler()
-        scaler.fit(ch_df.loc[train_sample_mask, cont_cols].to_numpy(dtype=float))
-        feat_ch = build_feat_mat(ch_df, scaler)
-
-        X_ch, t_ch, start_ch = window_channel(times_ch, feat_ch)
-        nf_win = window_is_non_feeding(X_ch) if TRAIN_NON_FEEDING_ONLY else np.ones(len(X_ch), dtype=bool)
-        print(
-            f"  {ch} windows: {len(X_ch):,} | non-feeding={int(nf_win.sum()):,} "
-            f"({100.0 * nf_win.mean():.1f}%)"
-        )
-
-        train_mask = (t_ch <= t_train_end) & nf_win
-        val_mask = (t_ch > t_train_end) & (t_ch <= t_val_end) & nf_win
-        unseen_mask = t_ch >= HEALTHY_BEFORE
-
-        X_train = X_ch[train_mask]
-        X_val = X_ch[val_mask]
-        print(
-            f"  windows: train(non-feed)={len(X_train):,} | val(non-feed)={len(X_val):,} | "
-            f"unseen={int(unseen_mask.sum()):,} | all={len(X_ch):,}"
-        )
-        if len(X_train) < 10 or len(X_val) < 5:
-            raise RuntimeError(f"Too few non-feeding windows in train/val for {ch}")
-
-        model = LSTMAutoencoder(SEQ_LEN, N_FEATURES).to(DEVICE)
-        print(f"  training {ch} on non-feeding windows only ...")
-        train_ae(model, X_train, X_val)
-        models[ch] = model
-        scalers[ch] = scaler
-
-        overall, feat_mse = reconstruction_errors(model, X_ch)
-        thr = float(np.percentile(overall[train_mask], THRESHOLD_PERCENTILE))
-        thresholds[ch] = thr
-        print(f"  {ch} threshold P{THRESHOLD_PERCENTILE:g} train(non-feed) = {thr:.6f}")
-
-        sig = feat_mse[:, FEAT_NAMES.index("signal")]
-        res = pd.DataFrame(
-            {
-                "time": t_ch,
-                "start_row_index": start_ch,
-                "channel": ch,
-                "tank": tank,
-                "recon_mse": overall,
-                "signal_mse": sig,
-                "is_feeding_window": (~nf_win).astype(np.float32),
-                "split": np.where(
-                    train_mask,
-                    "train",
-                    np.where(val_mask, "val", np.where(unseen_mask, "unseen", "other")),
-                ),
-            }
-        )
-        results_by_ch[ch] = res
-
-        print(f"  Scores (signal MSE, {ch}):")
-        for name in ("train", "val", "unseen"):
-            m = res["split"] == name
-            vals = res.loc[m, "signal_mse"].to_numpy()
-            if len(vals) == 0:
-                print(f"    {name:6s} n=0")
-                continue
-            print(f"    {name:6s} n={len(vals):,} | signal MSE={vals.mean():.6f}")
-        sick_m = (res["time"] >= SICK_AFTER).to_numpy()
-        if sick_m.any():
-            print(
-                f"    sick  n={int(sick_m.sum()):,} | "
-                f"signal MSE={res.loc[sick_m, 'signal_mse'].mean():.6f} (time >= {SICK_AFTER})"
-            )
-        else:
-            print(f"    sick  n=0 (no samples with time >= {SICK_AFTER})")
-
-if SAVE_ARTIFACTS:
-    save_artifacts(
-        ARTIFACT_DIR,
-        models,
-        scalers,
-        thresholds,
-        results_by_ch,
-        meta={
-            "run": "ex1",
-            "DATA_PATH": DATA_PATH,
-            "TRAIN_DAYS": TRAIN_DAYS,
-            "TRAIN_NON_FEEDING_ONLY": TRAIN_NON_FEEDING_ONLY,
-            "HEALTHY_BEFORE": str(HEALTHY_BEFORE),
-            "SICK_AFTER": str(SICK_AFTER),
-            "SEQ_LEN": SEQ_LEN,
-            "STRIDE": STRIDE,
-            "N_FEATURES": N_FEATURES,
-            "FEAT_NAMES": FEAT_NAMES,
-            "THRESHOLD_PERCENTILE": THRESHOLD_PERCENTILE,
-            "SCORE_TANKS": SCORE_TANKS,
-            "TANK_CHANNELS": TANK_CHANNELS,
-            "t_train_end": str(t_train_end),
-            "t_val_end": str(t_val_end),
-        },
+if PLOT_ONLY:
+    models, scalers, thresholds, results_by_ch, meta = load_artifacts(ARTIFACT_DIR)
+    HEALTHY_BEFORE = pd.Timestamp(meta.get("HEALTHY_BEFORE", SICK_AFTER))
+    t_train_end = pd.Timestamp(meta.get("t_train_end", HEALTHY_BEFORE))
+    t_val_end = pd.Timestamp(meta.get("t_val_end", HEALTHY_BEFORE))
+    print(
+        f"PLOT_ONLY: train <= {t_train_end} | val end {t_val_end} | "
+        f"unseen >= {HEALTHY_BEFORE} | sick marker >= {SICK_AFTER}"
     )
 else:
-    print("\nSkipping artifact save.")
+    t_train_end, t_val_end, HEALTHY_BEFORE = first_n_days_train_val_ends(df["time"], TRAIN_DAYS)
+    print(
+        f"Train on first {TRAIN_DAYS} calendar days | features={FEAT_NAMES}: "
+        f"train <= {t_train_end} | val ({t_train_end} , {t_val_end}] | "
+        f"unseen >= {HEALTHY_BEFORE} | sick marker >= {SICK_AFTER}"
+    )
+
+    cont_cols = ["signal", "time_since_feeding", "sin_time", "cos_time"]
+    models: dict[str, LSTMAutoencoder] = {}
+    scalers: dict[str, StandardScaler] = {}
+    thresholds: dict[str, float] = {}
+    results_by_ch: dict[str, pd.DataFrame] = {}
+
+    for tank in SCORE_TANKS:
+        channels = TANK_CHANNELS[tank]
+        print(f"\n######## Tank{tank} {channels} ########")
+        for ch in channels:
+            print(f"\n=== Channel {ch} (own scaler + AE, non-feeding train/val) ===")
+            ch_df = df.loc[df["channel"].astype(str) == ch].reset_index(drop=True)
+            times_ch = ch_df["time"]
+            row_non_feed = ch_df["is_feeding"].to_numpy(dtype=float) < 0.5
+
+            train_sample_mask = (times_ch <= t_train_end).to_numpy() & row_non_feed
+            if train_sample_mask.sum() < 10:
+                raise RuntimeError(f"Too few non-feeding train samples for {ch}")
+            scaler = StandardScaler()
+            scaler.fit(ch_df.loc[train_sample_mask, cont_cols].to_numpy(dtype=float))
+            feat_ch = build_feat_mat(ch_df, scaler)
+
+            X_ch, t_ch, start_ch = window_channel(times_ch, feat_ch)
+            nf_win = window_is_non_feeding(X_ch) if TRAIN_NON_FEEDING_ONLY else np.ones(len(X_ch), dtype=bool)
+            print(
+                f"  {ch} windows: {len(X_ch):,} | non-feeding={int(nf_win.sum()):,} "
+                f"({100.0 * nf_win.mean():.1f}%)"
+            )
+
+            train_mask = (t_ch <= t_train_end) & nf_win
+            val_mask = (t_ch > t_train_end) & (t_ch <= t_val_end) & nf_win
+            unseen_mask = (t_ch >= HEALTHY_BEFORE) & nf_win
+
+            X_train = X_ch[train_mask]
+            X_val = X_ch[val_mask]
+            print(
+                f"  windows: train(non-feed)={len(X_train):,} | val(non-feed)={len(X_val):,} | "
+                f"unseen(non-feed)={int(unseen_mask.sum()):,} | all={len(X_ch):,}"
+            )
+            if len(X_train) < 10 or len(X_val) < 5:
+                raise RuntimeError(f"Too few non-feeding windows in train/val for {ch}")
+
+            model = LSTMAutoencoder(SEQ_LEN, N_FEATURES).to(DEVICE)
+            print(f"  training {ch} on non-feeding windows only ...")
+            train_ae(model, X_train, X_val)
+            models[ch] = model
+            scalers[ch] = scaler
+
+            # Inference on non-feeding only — do not reconstruct feeding peaks
+            score_mask = nf_win if SCORE_NON_FEEDING_ONLY else np.ones(len(X_ch), dtype=bool)
+            X_score = X_ch[score_mask]
+            overall, feat_mse = reconstruction_errors(model, X_score)
+            train_mask_s = train_mask[score_mask]
+            val_mask_s = val_mask[score_mask]
+            unseen_mask_s = unseen_mask[score_mask]
+            thr = float(np.percentile(overall[train_mask_s], THRESHOLD_PERCENTILE))
+            thresholds[ch] = thr
+            print(f"  {ch} threshold P{THRESHOLD_PERCENTILE:g} train(non-feed) = {thr:.6f}")
+
+            sig = feat_mse[:, FEAT_NAMES.index("signal")]
+            res = pd.DataFrame(
+                {
+                    "time": t_ch[score_mask],
+                    "start_row_index": start_ch[score_mask],
+                    "channel": ch,
+                    "tank": tank,
+                    "recon_mse": overall,
+                    "signal_mse": sig,
+                    "is_feeding_window": (~nf_win[score_mask]).astype(np.float32),
+                    "split": np.where(
+                        train_mask_s,
+                        "train",
+                        np.where(val_mask_s, "val", np.where(unseen_mask_s, "unseen", "other")),
+                    ),
+                }
+            )
+            results_by_ch[ch] = res
+
+            print(f"  Scores (signal MSE, {ch}, non-feeding only={SCORE_NON_FEEDING_ONLY}):")
+            for name in ("train", "val", "unseen"):
+                m = res["split"] == name
+                vals = res.loc[m, "signal_mse"].to_numpy()
+                if len(vals) == 0:
+                    print(f"    {name:6s} n=0")
+                    continue
+                print(f"    {name:6s} n={len(vals):,} | signal MSE={vals.mean():.6f}")
+            sick_m = (res["time"] >= SICK_AFTER).to_numpy()
+            if sick_m.any():
+                print(
+                    f"    sick  n={int(sick_m.sum()):,} | "
+                    f"signal MSE={res.loc[sick_m, 'signal_mse'].mean():.6f} (time >= {SICK_AFTER})"
+                )
+            else:
+                print(f"    sick  n=0 (no samples with time >= {SICK_AFTER})")
+
+    if SAVE_ARTIFACTS:
+        save_artifacts(
+            ARTIFACT_DIR,
+            models,
+            scalers,
+            thresholds,
+            results_by_ch,
+            meta={
+                "run": "ex1",
+                "DATA_PATH": DATA_PATH,
+                "TRAIN_DAYS": TRAIN_DAYS,
+                "TRAIN_NON_FEEDING_ONLY": TRAIN_NON_FEEDING_ONLY,
+                "SCORE_NON_FEEDING_ONLY": SCORE_NON_FEEDING_ONLY,
+                "HEALTHY_BEFORE": str(HEALTHY_BEFORE),
+                "SICK_AFTER": str(SICK_AFTER),
+                "SEQ_LEN": SEQ_LEN,
+                "STRIDE": STRIDE,
+                "N_FEATURES": N_FEATURES,
+                "FEAT_NAMES": FEAT_NAMES,
+                "THRESHOLD_PERCENTILE": THRESHOLD_PERCENTILE,
+                "SCORE_TANKS": SCORE_TANKS,
+                "TANK_CHANNELS": TANK_CHANNELS,
+                "t_train_end": str(t_train_end),
+                "t_val_end": str(t_val_end),
+            },
+        )
+    else:
+        print("\nSkipping artifact save.")
 
 # ---------------------------------------------------------------------------
-# Plots from freshly trained results
+# Plots (shared for train + PLOT_ONLY)
 # ---------------------------------------------------------------------------
 plot_thresholds = thresholds_from_results(results_by_ch, THRESHOLD_PERCENTILE, split="train")
 print(
@@ -1032,12 +1109,13 @@ print(
 for ch_plot in PLOT_CHANNELS:
     print(f"  {ch_plot}: P{THRESHOLD_PERCENTILE:g} thr={plot_thresholds[ch_plot]:.6f}")
 
+plot_results = results_for_plot(results_by_ch)
 for tank in SCORE_TANKS:
     chs = [c for c in TANK_CHANNELS[tank] if c in PLOT_CHANNELS]
     if not chs:
         continue
-    n_anom = sum(int((results_by_ch[c]["recon_mse"] > plot_thresholds[c]).sum()) for c in chs)
-    n_win = sum(len(results_by_ch[c]) for c in chs)
+    n_anom = sum(int((plot_results[c]["recon_mse"] > plot_thresholds[c]).sum()) for c in chs)
+    n_win = sum(len(plot_results[c]) for c in chs)
     print(
         f"  tank{tank} {chs}: windows={n_win:,} | "
         f"anomalies={n_anom:,} ({100.0 * n_anom / max(n_win, 1):.2f}%) | "
@@ -1045,7 +1123,7 @@ for tank in SCORE_TANKS:
     )
 
 plot_all_channels_excess_auc(
-    results_by_ch,
+    plot_results,
     plot_thresholds,
     tank_channels_plot,
     healthy_before=HEALTHY_BEFORE,
@@ -1055,4 +1133,7 @@ plot_all_channels_excess_auc(
 )
 
 print("\nDone.")
-print(f"data={DATA_PATH} | features={FEAT_NAMES} | TRAIN_DAYS={TRAIN_DAYS} | artifacts={ARTIFACT_DIR}")
+print(
+    f"PLOT_ONLY={PLOT_ONLY} | data={DATA_PATH} | features={FEAT_NAMES} | "
+    f"TRAIN_DAYS={TRAIN_DAYS} | artifacts={ARTIFACT_DIR}"
+)
