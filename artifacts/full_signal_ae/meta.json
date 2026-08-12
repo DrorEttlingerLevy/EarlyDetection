@@ -1,0 +1,29 @@
+{
+  "HEALTHY_BEFORE": "2025-04-01 00:00:00",
+  "SICK_AFTER": "2025-04-10 00:00:00",
+  "SEQ_LEN": 256,
+  "STRIDE": 10,
+  "THRESHOLD_PERCENTILE": 0,
+  "TRAIN_NON_FEEDING_ONLY": true,
+  "SCORE_TANKS": [
+    1,
+    2,
+    3
+  ],
+  "TANK_CHANNELS": {
+    "1": [
+      "Ch0",
+      "Ch1"
+    ],
+    "2": [
+      "Ch2",
+      "Ch3"
+    ],
+    "3": [
+      "Ch4",
+      "Ch5"
+    ]
+  },
+  "t_train_end": "2025-03-31 13:11:56",
+  "t_val_end": "2025-03-31 23:59:56"
+}

@@ -1,0 +1,40 @@
+{
+  "run": "ex1",
+  "DATA_PATH": "C:\\Users\\dror\\Projects\\EarlyDetection\\ex1_features.parquet",
+  "TRAIN_DAYS": 5,
+  "TRAIN_NON_FEEDING_ONLY": true,
+  "HEALTHY_BEFORE": "2024-11-05 00:00:00",
+  "SICK_AFTER": "2024-11-10 00:00:00",
+  "SEQ_LEN": 256,
+  "STRIDE": 10,
+  "N_FEATURES": 5,
+  "FEAT_NAMES": [
+    "signal",
+    "time_since_feeding",
+    "sin_time",
+    "cos_time",
+    "is_feeding"
+  ],
+  "THRESHOLD_PERCENTILE": 0,
+  "SCORE_TANKS": [
+    1,
+    2,
+    3
+  ],
+  "TANK_CHANNELS": {
+    "1": [
+      "Ch1",
+      "Ch2"
+    ],
+    "2": [
+      "Ch3",
+      "Ch4"
+    ],
+    "3": [
+      "Ch5",
+      "Ch6"
+    ]
+  },
+  "t_train_end": "2024-11-04 07:23:54",
+  "t_val_end": "2024-11-04 23:59:54"
+}
