@@ -29,7 +29,8 @@ DATA_PATH = r"C:\Users\dror\Projects\EarlyDetection\data\combined.parquet"
 ARTIFACT_DIR = Path(r"C:\Users\dror\Projects\EarlyDetection\artifacts\full_signal_ae")
 
 # Set True to skip training and only load saved results for plotting
-PLOT_ONLY = True
+# (must retrain after changing architecture — old checkpoints won't match)
+PLOT_ONLY = False
 
 TANK_CHANNELS = {
     1: ["Ch0", "Ch1"],
@@ -57,6 +58,8 @@ STRIDE = 10           # ~1 min between windows
 N_FEATURES = 5        # signal + time_since_feeding + sin_time + cos_time + is_feeding
 FEAT_NAMES = ["signal", "time_since_feeding", "sin_time", "cos_time", "is_feeding"]
 IS_FEEDING_FEAT = FEAT_NAMES.index("is_feeding")
+LSTM_HIDDEN_1 = 64
+LSTM_HIDDEN_2 = 32
 TRAIN_NON_FEEDING_ONLY = True  # train/val only on windows with is_feeding == 0 everywhere
 # Also score/plot/export only non-feeding windows (same domain as training)
 SCORE_NON_FEEDING_ONLY = True
@@ -74,6 +77,8 @@ PLOT_CHANNELS = ["Ch0", "Ch2", "Ch4"]
 # Rolling mean over daily excess AUC points
 ROLLING_DAYS = 3
 FEATURE_PLOT_STRIDE = 10  # downsample for feature timeline plots
+# Gaps larger than this (minutes) do not contribute to recon-error integrals
+MAX_INTEGRAL_GAP_MIN = 5.0
 
 if not torch.cuda.is_available():
     raise RuntimeError("CUDA GPU required — torch.cuda.is_available() is False (no CPU fallback).")
@@ -89,15 +94,23 @@ class LSTMAutoencoder(nn.Module):
       LSTM(64) -> LSTM(32) -> RepeatVector(T) -> LSTM(32) -> LSTM(64) -> Dense(F)
     """
 
-    def __init__(self, seq_len: int, n_features: int = N_FEATURES):
+    def __init__(
+        self,
+        seq_len: int,
+        n_features: int = N_FEATURES,
+        hidden1: int = LSTM_HIDDEN_1,
+        hidden2: int = LSTM_HIDDEN_2,
+    ):
         super().__init__()
         self.seq_len = seq_len
         self.n_features = n_features
-        self.enc1 = nn.LSTM(n_features, 64, batch_first=True)
-        self.enc2 = nn.LSTM(64, 32, batch_first=True)
-        self.dec1 = nn.LSTM(32, 32, batch_first=True)
-        self.dec2 = nn.LSTM(32, 64, batch_first=True)
-        self.out = nn.Linear(64, n_features)
+        self.hidden1 = hidden1
+        self.hidden2 = hidden2
+        self.enc1 = nn.LSTM(n_features, hidden1, batch_first=True)
+        self.enc2 = nn.LSTM(hidden1, hidden2, batch_first=True)
+        self.dec1 = nn.LSTM(hidden2, hidden2, batch_first=True)
+        self.dec2 = nn.LSTM(hidden2, hidden1, batch_first=True)
+        self.out = nn.Linear(hidden1, n_features)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h1, _ = self.enc1(x)
@@ -591,6 +604,8 @@ def save_artifacts(
                 "state_dict": model.state_dict(),
                 "seq_len": model.seq_len,
                 "n_features": model.n_features,
+                "hidden1": model.hidden1,
+                "hidden2": model.hidden2,
             },
             artifact_dir / "models" / f"{ch}.pt",
         )
@@ -630,7 +645,12 @@ def load_artifacts(
     scalers: dict[str, StandardScaler] = {}
     for ch in results_by_ch:
         ckpt = torch.load(artifact_dir / "models" / f"{ch}.pt", map_location=DEVICE, weights_only=False)
-        model = LSTMAutoencoder(int(ckpt["seq_len"]), int(ckpt["n_features"])).to(DEVICE)
+        model = LSTMAutoencoder(
+            int(ckpt["seq_len"]),
+            int(ckpt["n_features"]),
+            hidden1=int(ckpt.get("hidden1", LSTM_HIDDEN_1)),
+            hidden2=int(ckpt.get("hidden2", LSTM_HIDDEN_2)),
+        ).to(DEVICE)
         model.load_state_dict(ckpt["state_dict"])
         model.eval()
         models[ch] = model
@@ -668,6 +688,116 @@ def results_for_plot(results_by_ch: dict[str, pd.DataFrame]) -> dict[str, pd.Dat
             continue
         out[ch] = res.loc[res["is_feeding_window"].to_numpy(dtype=float) < 0.5].reset_index(drop=True)
     return out
+
+
+def cumulative_integral_skip_gaps(
+    times: pd.Series,
+    values: np.ndarray,
+    max_gap_min: float = MAX_INTEGRAL_GAP_MIN,
+) -> tuple[pd.DatetimeIndex, np.ndarray, float, int]:
+    """
+    Cumulative trapezoid integral of values vs time.
+    Intervals longer than max_gap_min contribute 0 (missing / feeding holes).
+    Returns (times, cumulative_integral, total_integral, n_gaps_skipped).
+    """
+    t = pd.to_datetime(times)
+    vals = np.asarray(values, dtype=np.float64)
+    if len(vals) == 0:
+        return pd.DatetimeIndex([]), np.array([], dtype=np.float64), 0.0, 0
+    if len(vals) == 1:
+        return pd.DatetimeIndex(t), np.array([0.0], dtype=np.float64), 0.0, 0
+
+    t_ns = t.to_numpy(dtype="datetime64[ns]").astype(np.int64)
+    dt_days = np.diff(t_ns) / (1e9 * 86400.0)
+    dt_min = dt_days * (24.0 * 60.0)
+    ok = dt_min <= max_gap_min
+    n_skip = int((~ok).sum())
+    avg = 0.5 * (vals[1:] + vals[:-1])
+    step = np.where(ok, avg * dt_days, 0.0)
+    cum = np.concatenate([[0.0], np.cumsum(step)])
+    return pd.DatetimeIndex(t), cum, float(cum[-1]), n_skip
+
+
+def plot_recon_error_integral(
+    results_by_ch: dict[str, pd.DataFrame],
+    thresholds: dict[str, float],
+    healthy_before: pd.Timestamp,
+    sick_after: pd.Timestamp,
+    plot_channels: list[str] | None = None,
+    train_end: pd.Timestamp | None = None,
+    max_gap_min: float = MAX_INTEGRAL_GAP_MIN,
+) -> None:
+    """
+    Cumulative integral of recon_mse (and excess above threshold) vs time.
+    Large gaps contribute 0 area. Blue band = trained-on period.
+    """
+    ch_colors = {
+        "Ch0": "tab:blue",
+        "Ch1": "deepskyblue",
+        "Ch2": "tab:orange",
+        "Ch3": "gold",
+        "Ch4": "tab:green",
+        "Ch5": "limegreen",
+    }
+    if plot_channels is None:
+        channels = sorted(results_by_ch.keys(), key=lambda c: int(c.replace("Ch", "")))
+    else:
+        channels = [ch for ch in plot_channels if ch in results_by_ch]
+    if not channels:
+        print("No channels for integral plot")
+        return
+
+    train_end_ts = pd.Timestamp(train_end) if train_end is not None else pd.Timestamp(healthy_before)
+    fig, (ax_mse, ax_exc) = plt.subplots(2, 1, figsize=(14, 7.5), sharex=True, constrained_layout=True)
+
+    print(f"\n=== Cumulative recon_mse integral (gaps > {max_gap_min:g} min skipped) ===")
+    day_min = None
+    for ch in channels:
+        res = results_by_ch[ch].sort_values("time").reset_index(drop=True)
+        if res.empty:
+            continue
+        thr = float(thresholds.get(ch, 0.0))
+        t = pd.to_datetime(res["time"])
+        mse = res["recon_mse"].to_numpy(dtype=np.float64)
+        excess = np.maximum(0.0, mse - thr)
+
+        t_mse, cum_mse, tot_mse, n_skip = cumulative_integral_skip_gaps(t, mse, max_gap_min)
+        _, cum_exc, tot_exc, _ = cumulative_integral_skip_gaps(t, excess, max_gap_min)
+        color = ch_colors.get(ch, None)
+        ax_mse.plot(t_mse, cum_mse, "-", linewidth=1.6, color=color, label=f"{ch} (total={tot_mse:.4f})")
+        ax_exc.plot(t_mse, cum_exc, "-", linewidth=1.6, color=color, label=f"{ch} (total={tot_exc:.4f})")
+
+        d0 = t.iloc[0].normalize()
+        day_min = d0 if day_min is None else min(day_min, d0)
+        print(
+            f"  {ch}: n={len(res):,} | integral recon_mse={tot_mse:.6f} MSE*days | "
+            f"integral excess={tot_exc:.6f} MSE*days | gaps_skipped={n_skip}"
+        )
+
+    for ax, ylab, title in (
+        (ax_mse, "integral recon_mse (MSE * days)", "Cumulative reconstruction-error integral"),
+        (
+            ax_exc,
+            f"integral max(0, recon_mse-P{THRESHOLD_PERCENTILE:g}) (MSE * days)",
+            f"Cumulative excess integral above P{THRESHOLD_PERCENTILE:g}",
+        ),
+    ):
+        if day_min is not None:
+            ax.axvspan(day_min, train_end_ts, color="tab:blue", alpha=0.12, zorder=0, label="Trained-on")
+        ax.axvline(healthy_before, color="gray", linestyle="--", linewidth=1.0, alpha=0.75)
+        ax.axvline(sick_after, color="red", linestyle="--", linewidth=1.0, alpha=0.75)
+        ax.set_ylabel(ylab)
+        ax.set_title(title)
+        ax.legend(loc="upper left", fontsize=8)
+        ax.grid(True, alpha=0.3)
+
+    ax_exc.set_xlabel("Time")
+    fig.suptitle(
+        f"LSTM AE — error integrals (non-feeding; gaps > {max_gap_min:g} min skipped)",
+        fontsize=12,
+    )
+    fig.autofmt_xdate()
+    plt.show()
 
 
 def plot_all_channels_excess_auc(
@@ -1032,7 +1162,8 @@ def plot_daily_means_no_rolling(
 # ---------------------------------------------------------------------------
 print(f"Device: {DEVICE} | GPU: {torch.cuda.get_device_name(0)}")
 print(
-    f"Config: LSTM(64)->LSTM(32)->Repeat->LSTM(32)->LSTM(64) | "
+    f"Config: LSTM({LSTM_HIDDEN_1})->LSTM({LSTM_HIDDEN_2})->Repeat->"
+    f"LSTM({LSTM_HIDDEN_2})->LSTM({LSTM_HIDDEN_1}) | "
     f"SEQ_LEN={SEQ_LEN} ({SEQ_LEN * 6 / 60:.1f} min) | STRIDE={STRIDE} (~{STRIDE * 6 / 60:.1f} min) | "
     f"EPOCHS={EPOCHS} | PATIENCE={PATIENCE} | one model per channel | "
     f"tanks={SCORE_TANKS} | PLOT_ONLY={PLOT_ONLY}"
@@ -1194,6 +1325,8 @@ else:
             "SEQ_LEN": SEQ_LEN,
             "STRIDE": STRIDE,
             "THRESHOLD_PERCENTILE": THRESHOLD_PERCENTILE,
+            "LSTM_HIDDEN_1": LSTM_HIDDEN_1,
+            "LSTM_HIDDEN_2": LSTM_HIDDEN_2,
             "TRAIN_NON_FEEDING_ONLY": TRAIN_NON_FEEDING_ONLY,
             "SCORE_NON_FEEDING_ONLY": SCORE_NON_FEEDING_ONLY,
             "SCORE_TANKS": SCORE_TANKS,
@@ -1242,6 +1375,15 @@ plot_all_channels_excess_auc(
     plot_results,
     plot_thresholds,
     tank_channels_plot,
+    healthy_before=HEALTHY_BEFORE,
+    sick_after=SICK_AFTER,
+    plot_channels=PLOT_CHANNELS,
+    train_end=plot_train_end,
+)
+
+plot_recon_error_integral(
+    plot_results,
+    plot_thresholds,
     healthy_before=HEALTHY_BEFORE,
     sick_after=SICK_AFTER,
     plot_channels=PLOT_CHANNELS,

@@ -4,7 +4,10 @@
   "SEQ_LEN": 256,
   "STRIDE": 10,
   "THRESHOLD_PERCENTILE": 0,
+  "LSTM_HIDDEN_1": 64,
+  "LSTM_HIDDEN_2": 32,
   "TRAIN_NON_FEEDING_ONLY": true,
+  "SCORE_NON_FEEDING_ONLY": true,
   "SCORE_TANKS": [
     1,
     2,
